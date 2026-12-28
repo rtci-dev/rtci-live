@@ -64,7 +64,11 @@ async fn spawn_real_server(max_seed_peers: usize) -> (SocketAddr, tokio::task::J
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
     let http_addr = listener.local_addr().expect("http local_addr");
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     (http_addr, handle)
 }
@@ -291,6 +295,7 @@ async fn obs_style_whip_ingest_and_whep_playback_over_real_udp() {
     let mut sub_sock: Option<UdpSocket> = None;
     let mut sub_addr: Option<SocketAddr> = None;
     let mut whep_session_id: Option<String> = None;
+    let mut whep_session_token: Option<String> = None;
     let mut sub_connected = false;
     let mut sub_rx_video_packets = 0usize;
     let mut sub_rx_audio_packets = 0usize;
@@ -411,6 +416,10 @@ async fn obs_style_whip_ingest_and_whep_playback_over_real_udp() {
                     .unwrap()
                     .to_owned();
                 whep_session_id = loc.rsplit('/').next().map(str::to_owned);
+                whep_session_token = w_headers
+                    .get("x-whep-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let answer = String::from_utf8(w_body).expect("utf8 whep answer");
                 pc.set_remote_description(
                     Instant::now(),
@@ -473,13 +482,24 @@ async fn obs_style_whip_ingest_and_whep_playback_over_real_udp() {
     assert!(dvr_json["total_video_frames"].as_u64().unwrap() >= 1);
     assert!(dvr_json["total_audio_frames"].as_u64().unwrap() >= 1);
 
-    // 6. Verify layer switching endpoint works on active WHEP session
+    // 6. Verify layer switching endpoint requires WHEP session token and works with valid token
     let sid = whep_session_id.expect("whep session id");
-    let (layer_status, _, _) = http_request(
+    let whep_tok = whep_session_token.expect("whep session token header");
+    let (unauth_layer_status, _, _) = http_request(
         http_addr,
         Method::POST,
         &format!("/api/whep/{sid}/layer?rid="),
         &[],
+        vec![],
+    )
+    .await;
+    assert_eq!(unauth_layer_status, StatusCode::UNAUTHORIZED);
+
+    let (layer_status, _, _) = http_request(
+        http_addr,
+        Method::POST,
+        &format!("/api/whep/{sid}/layer?rid="),
+        &[("X-Whep-Token", &whep_tok)],
         vec![],
     )
     .await;
@@ -510,8 +530,31 @@ async fn swarm_ws_signaling_signed_chunks_and_p2p_offload_e2e() {
     // max_seed_peers = 1 -> first peer is Tier-0 Seed, second peer is Tier-1 Mesh
     let (http_addr, server_handle) = spawn_real_server(1).await;
 
-    // 1. Connect Tier-0 Seed peer to /ws/swarm/live
-    let seed_url = format!("ws://{http_addr}/ws/swarm/live?peer_id=seed-peer&user_id=alice");
+    // 1. Register & connect Tier-0 Seed peer to /ws/swarm/live
+    let (seed_reg_status, _, seed_reg_body) = http_request(
+        http_addr,
+        Method::POST,
+        "/api/streams/live/swarm/register",
+        &[("Content-Type", "application/json")],
+        json!({
+            "peer_id": "seed-peer",
+            "user_id": "alice",
+            "capabilities": { "rtt_ms": 12, "upload_kbps": 25000 }
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(seed_reg_status, StatusCode::OK);
+    let seed_reg_json: Value = serde_json::from_slice(&seed_reg_body).unwrap();
+    let seed_token = seed_reg_json["session_token"]
+        .as_str()
+        .expect("seed session_token")
+        .to_owned();
+
+    let seed_url = format!(
+        "ws://{http_addr}/ws/swarm/live?peer_id=seed-peer&user_id=alice&token={seed_token}"
+    );
     let (mut seed_ws, _) = tokio_tungstenite::connect_async(&seed_url)
         .await
         .expect("connect seed ws");
@@ -537,8 +580,30 @@ async fn swarm_ws_signaling_signed_chunks_and_p2p_offload_e2e() {
         .expect("valid Ed25519 pubkey")
         .with_expected_stream(stream_id);
 
-    // 2. Connect Tier-1 Mesh peer to /ws/swarm/live
-    let mesh_url = format!("ws://{http_addr}/ws/swarm/live?peer_id=mesh-peer&user_id=bob");
+    // 2. Register & connect Tier-1 Mesh peer to /ws/swarm/live
+    let (mesh_reg_status, _, mesh_reg_body) = http_request(
+        http_addr,
+        Method::POST,
+        "/api/streams/live/swarm/register",
+        &[("Content-Type", "application/json")],
+        json!({
+            "peer_id": "mesh-peer",
+            "user_id": "bob",
+            "capabilities": { "rtt_ms": 18, "upload_kbps": 12000 }
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(mesh_reg_status, StatusCode::OK);
+    let mesh_reg_json: Value = serde_json::from_slice(&mesh_reg_body).unwrap();
+    let mesh_token = mesh_reg_json["session_token"]
+        .as_str()
+        .expect("mesh session_token")
+        .to_owned();
+
+    let mesh_url =
+        format!("ws://{http_addr}/ws/swarm/live?peer_id=mesh-peer&user_id=bob&token={mesh_token}");
     let (mut mesh_ws, _) = tokio_tungstenite::connect_async(&mesh_url)
         .await
         .expect("connect mesh ws");
@@ -584,12 +649,15 @@ async fn swarm_ws_signaling_signed_chunks_and_p2p_offload_e2e() {
             .any(|n| n["peer_id"] == json!("mesh-peer"))
     );
 
-    // 3. Emit 2 signed origin chunks -> delivered as binary frames ONLY to Tier-0 Seed peer
+    // 3. Emit 2 signed origin chunks (requires admin token) -> delivered as binary frames ONLY to Tier-0 Seed peer
     let (emit_status, _, emit_body) = http_request(
         http_addr,
         Method::POST,
         "/api/streams/live/swarm/emit-test-chunk",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer secret-admin-token"),
+        ],
         json!({ "payload_text": "e2e-signed-video-chunk", "count": 2 })
             .to_string()
             .into_bytes(),
@@ -734,6 +802,7 @@ async fn swarm_ws_signaling_signed_chunks_and_p2p_offload_e2e() {
         &[("Content-Type", "application/json")],
         json!({
             "peer_id": "seed-peer",
+            "session_token": seed_token,
             "user_id": "alice",
             "rtt_ms": 12,
             "upload_kbps": 25000,
@@ -759,6 +828,7 @@ async fn swarm_ws_signaling_signed_chunks_and_p2p_offload_e2e() {
         &[("Content-Type", "application/json")],
         json!({
             "peer_id": "mesh-peer",
+            "session_token": mesh_token,
             "user_id": "bob",
             "rtt_ms": 18,
             "upload_kbps": 12000,
@@ -830,6 +900,7 @@ async fn swarm_ws_signaling_signed_chunks_and_p2p_offload_e2e() {
         &[("Content-Type", "application/json")],
         json!({
             "peer_id": "seed-peer",
+            "session_token": seed_token,
             "user_id": "alice",
             "rtt_ms": 12,
             "upload_kbps": 25000,

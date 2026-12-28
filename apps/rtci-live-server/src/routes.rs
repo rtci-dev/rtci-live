@@ -1,11 +1,13 @@
 //! Axum HTTP, WHIP/WHEP, WebRTC DataChannel signaling, Swarm tracker, Mod REST, and WebSocket routes.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{any, get, post};
 use futures_util::{SinkExt, StreamExt};
@@ -18,10 +20,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::dvr::{ClipFormat, ClipSummary, DvrStatus};
 use crate::ingest::IngestStatsSnapshot;
-use crate::state::{AppState, MetricsSnapshot, lock_unpoison, now_unix_ms};
+use crate::state::{
+    AppState, MetricsSnapshot, ct_eq_secret, generate_secret_token, lock_unpoison, now_unix_ms,
+};
 use crate::swarm_hub::{SWARM_WS_QUEUE_CAPACITY, SwarmWsOutbound};
 
 const CHAT_DIRECT_QUEUE_CAPACITY: usize = 64;
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+const HEADER_WHEP_TOKEN: &str = "x-whep-token";
+const HEADER_SWARM_TOKEN: &str = "x-swarm-token";
+const HEADER_SESSION_TOKEN: &str = "x-session-token";
+const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; media-src 'self' blob: mediastream:; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
@@ -68,7 +77,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/metrics", get(get_metrics_json))
         .route("/metrics", get(get_metrics_prometheus))
+        .layer(middleware::from_fn(apply_security_headers))
         .with_state(state)
+}
+
+async fn apply_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_POLICY),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn handle_whip(
@@ -77,8 +106,19 @@ async fn handle_whip(
     request: Request,
 ) -> Response {
     let method = request.method().clone();
-    // Explicit stream-key check for POST so a wrong key gets 401/404 instead of 405
-    if method == Method::POST && param != app.config.stream_key {
+    // Enforce constant-time Bearer auth on WHIP POST, PATCH, and DELETE before checking path.
+    if matches!(method, Method::POST | Method::PATCH | Method::DELETE)
+        && !is_bearer_match(request.headers(), &app.config.stream_key)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            "unauthorized",
+        )
+            .into_response();
+    }
+    // Explicit constant-time stream-key check for POST so a wrong key gets 404 instead of 405.
+    if method == Method::POST && !ct_eq_secret(&param, &app.config.stream_key) {
         return (StatusCode::NOT_FOUND, "unknown stream key").into_response();
     }
     dispatch_sfu_signal(app, SfuRole::Publisher, request).await
@@ -92,6 +132,17 @@ async fn handle_whep(
     let method = request.method().clone();
     if matches!(method, Method::POST | Method::HEAD) && param != app.config.channel {
         return (StatusCode::NOT_FOUND, "unknown channel").into_response();
+    }
+    if matches!(method, Method::PATCH | Method::DELETE) {
+        let token = extract_session_token(request.headers(), HEADER_WHEP_TOKEN);
+        if !token.is_some_and(|t| app.verify_whep_token(&param, t)) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                "unauthorized WHEP session",
+            )
+                .into_response();
+        }
     }
     dispatch_sfu_signal(app, SfuRole::Subscriber, request).await
 }
@@ -124,7 +175,20 @@ async fn dispatch_sfu_signal(app: AppState, role: SfuRole, request: Request) -> 
                     app.refresh_sfu_metrics();
                     app.sfu_notify.notify_one();
                     app.sync_stream_metadata();
-                    endpoint.created(&c.id, &c.answer, Some(&c.etag))
+                    let mut resp = endpoint.created(&c.id, &c.answer, Some(&c.etag));
+                    if role == SfuRole::Subscriber {
+                        let whep_token = app.issue_whep_token(c.id.clone());
+                        if let Ok(val) = HeaderValue::from_str(&whep_token) {
+                            resp.headers_mut().insert(HEADER_WHEP_TOKEN, val);
+                        }
+                        resp.headers_mut().insert(
+                            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            HeaderValue::from_static(
+                                "Location, ETag, Link, Retry-After, Accept-Post, Accept-Patch, X-Whep-Token",
+                            ),
+                        );
+                    }
+                    resp
                 }
                 Err(SfuError::NotLive) => endpoint.not_live(RETRY_AFTER_SECONDS),
                 Err(SfuError::PublisherLive) => endpoint.status(StatusCode::CONFLICT),
@@ -169,6 +233,9 @@ async fn dispatch_sfu_signal(app: AppState, role: SfuRole, request: Request) -> 
                 sfu.role(&session) == Some(role) && sfu.delete(now, &session)
             };
             if deleted {
+                if role == SfuRole::Subscriber {
+                    app.revoke_whep_token(&session);
+                }
                 app.refresh_sfu_metrics();
                 app.sfu_notify.notify_one();
                 app.sync_stream_metadata();
@@ -192,7 +259,12 @@ async fn set_whep_layer(
     State(app): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<LayerQuery>,
+    headers: HeaderMap,
 ) -> StatusCode {
+    let token = extract_session_token(&headers, HEADER_WHEP_TOKEN);
+    if !token.is_some_and(|t| app.verify_whep_token(&id, t)) {
+        return StatusCode::UNAUTHORIZED;
+    }
     let rid = query.rid.filter(|r| !r.is_empty());
     let now = app.runtime.now();
     let found = lock_unpoison(&app.sfu).set_manual_layer(now, &id, rid);
@@ -210,6 +282,26 @@ struct DcOfferQuery {
     display_name: Option<String>,
 }
 
+/// Resolves an authoritative `user_id` for chat/DC entry points.
+///
+/// Unauthenticated callers can NEVER bind to `"owner"`, reserved privileged identifiers,
+/// or any existing staff (`Owner`/`Moderator`) user; collisions are assigned a fresh
+/// cryptographically random `viewer_<hex>` identifier.
+fn resolve_chat_user_id(app: &AppState, requested: Option<String>, is_admin: bool) -> String {
+    if is_admin {
+        return "owner".to_owned();
+    }
+    let chat = lock_unpoison(&app.chat);
+    if let Some(candidate) = requested
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        && !chat.is_privileged_user(&candidate)
+    {
+        return candidate;
+    }
+    format!("viewer_{}", generate_secret_token(8))
+}
+
 /// Accepts an SDP offer for a WebRTC DataChannel peer carrying `chat` / `mod` channels.
 async fn handle_dc_offer(
     State(app): State<AppState>,
@@ -222,14 +314,7 @@ async fn handle_dc_offer(
         return (StatusCode::NOT_FOUND, "unknown channel").into_response();
     }
     let is_admin = is_admin_bearer(&headers, &app.config.admin_token);
-    let user_id = if is_admin {
-        "owner".to_owned()
-    } else {
-        query
-            .user_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("dc-viewer-{}", now_unix_ms() % 1_000_000))
-    };
+    let user_id = resolve_chat_user_id(&app, query.user_id, is_admin);
     let display_name = query
         .display_name
         .filter(|s| !s.trim().is_empty())
@@ -242,18 +327,22 @@ async fn handle_dc_offer(
         });
     {
         let mut chat = lock_unpoison(&app.chat);
-        let default_role = if is_admin { Role::Owner } else { Role::Viewer };
-        chat.ensure_user(&user_id, &display_name, default_role);
+        if is_admin {
+            chat.ensure_user(&user_id, &display_name, Role::Owner);
+        } else {
+            let _ = chat.ensure_unprivileged_user(&user_id, &display_name, Role::Viewer);
+        }
         if chat.user(&user_id).is_some_and(|u| u.channel_points == 0) {
             let _ = chat.accrue_channel_points(&user_id, 500, 0);
         }
     }
 
     let now = app.runtime.now();
-    match lock_unpoison(&app.dc_hub).accept_offer(now, user_id, &body) {
+    match lock_unpoison(&app.dc_hub).accept_offer(now, user_id.clone(), &body) {
         Ok((session_id, answer_sdp)) => {
             app.dc_notify.notify_one();
-            (
+            let session_token = app.issue_viewer_session(user_id);
+            let mut resp = (
                 StatusCode::CREATED,
                 [
                     (header::CONTENT_TYPE, "application/sdp".to_owned()),
@@ -264,7 +353,15 @@ async fn handle_dc_offer(
                 ],
                 answer_sdp,
             )
-                .into_response()
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&session_token) {
+                resp.headers_mut().insert(HEADER_SESSION_TOKEN, val);
+            }
+            resp.headers_mut().insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static("Location, X-Session-Token"),
+            );
+            resp
         }
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
     }
@@ -303,33 +400,85 @@ async fn get_swarm_info(
 struct SwarmRegisterReq {
     peer_id: String,
     #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
     capabilities: PeerCapabilities,
+}
+
+#[derive(Serialize)]
+struct SwarmRegisterResp {
+    #[serde(flatten)]
+    assignment: rtci_swarm::SwarmAssignment,
+    session_token: String,
 }
 
 async fn register_swarm_peer(
     State(app): State<AppState>,
     Path(channel): Path<String>,
     Json(req): Json<SwarmRegisterReq>,
-) -> Result<Json<rtci_swarm::SwarmAssignment>, StatusCode> {
+) -> Result<Response, StatusCode> {
     if channel != app.config.channel {
         return Err(StatusCode::NOT_FOUND);
     }
-    if req.peer_id.trim().is_empty() {
+    let peer_id = req.peer_id.trim().to_owned();
+    if peer_id.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let assignment = lock_unpoison(&app.swarm).register_peer(
+
+    // Never allow unauthenticated swarm join to bind a privileged chat user_id.
+    let safe_user_id = req
+        .user_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .filter(|uid| !lock_unpoison(&app.chat).is_privileged_user(uid));
+
+    let session_token = generate_secret_token(32);
+    {
+        let mut hub = lock_unpoison(&app.swarm_hub);
+        if !hub.issue_session(peer_id.clone(), session_token.clone(), safe_user_id) {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
+
+    let peer_key = PeerId::new(peer_id);
+    let updates = lock_unpoison(&app.swarm).register_peer_with_updates(
         app.stream_id,
-        PeerId::new(req.peer_id),
+        peer_key.clone(),
         req.capabilities,
         now_unix_ms(),
     );
+    let assignment = updates
+        .iter()
+        .find(|a| a.peer_id == peer_key)
+        .cloned()
+        .unwrap_or_else(|| {
+            lock_unpoison(&app.swarm)
+                .assignment_for(app.stream_id, &peer_key)
+                .expect("registered peer must have assignment")
+        });
+    let other_updates: Vec<_> = updates
+        .into_iter()
+        .filter(|a| a.peer_id != peer_key)
+        .collect();
+    app.dispatch_swarm_updates(other_updates, None);
     app.sync_stream_metadata();
-    Ok(Json(assignment))
+
+    let mut resp = Json(SwarmRegisterResp {
+        assignment,
+        session_token: session_token.clone(),
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&session_token) {
+        resp.headers_mut().insert(HEADER_SWARM_TOKEN, val);
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
 struct SwarmHeartbeatReq {
     peer_id: String,
+    #[serde(default)]
+    session_token: Option<String>,
     user_id: Option<String>,
     rtt_ms: u16,
     upload_kbps: u32,
@@ -339,11 +488,43 @@ struct SwarmHeartbeatReq {
 async fn swarm_heartbeat(
     State(app): State<AppState>,
     Path(channel): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<SwarmHeartbeatReq>,
 ) -> Result<Json<rtci_swarm::SwarmAssignment>, StatusCode> {
     if channel != app.config.channel {
         return Err(StatusCode::NOT_FOUND);
     }
+    let token = req
+        .session_token
+        .as_deref()
+        .or_else(|| extract_session_token(&headers, HEADER_SWARM_TOKEN));
+    let Some(token) = token else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let (authorized, bound_user_id) = {
+        let mut hub = lock_unpoison(&app.swarm_hub);
+        if !hub.verify_session_token(&req.peer_id, token) {
+            (false, None)
+        } else {
+            let mut bound = hub.session_user_id(&req.peer_id);
+            if bound.is_none()
+                && let Some(candidate) = req
+                    .user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && !lock_unpoison(&app.chat).is_privileged_user(candidate)
+            {
+                hub.set_session_user_id_if_unset(&req.peer_id, candidate.to_owned());
+                bound = Some(candidate.to_owned());
+            }
+            (true, bound)
+        }
+    };
+    if !authorized {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
     let peer_id = PeerId::new(req.peer_id);
     let Some(assignment) = lock_unpoison(&app.swarm).heartbeat(
         app.stream_id,
@@ -358,12 +539,18 @@ async fn swarm_heartbeat(
 
     // Award natural anti-leech Channel Points bonus for viewers uploading chunks to peers!
     // Deliver PointsUpdated exclusively to the individual viewer (never O(N^2) room broadcast).
-    if let Some(uid) = req.user_id.filter(|s| !s.trim().is_empty()) {
+    if let Some(uid) = bound_user_id {
         let bonus = (req.stats.p2p_chunks_tx / 10).min(100);
         let ev = {
             let mut chat = lock_unpoison(&app.chat);
-            chat.ensure_user(&uid, &uid, Role::Viewer);
-            chat.accrue_channel_points(&uid, 10, bonus)
+            if chat
+                .ensure_unprivileged_user(&uid, &uid, Role::Viewer)
+                .is_ok()
+            {
+                chat.accrue_channel_points(&uid, 10, bonus)
+            } else {
+                None
+            }
         };
         if let Some(ev) = ev {
             app.send_event_to_user(&uid, &ev);
@@ -393,10 +580,14 @@ struct EmitTestChunkResp {
 async fn emit_swarm_test_chunk(
     State(app): State<AppState>,
     Path(channel): Path<String>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<EmitTestChunkResp>, StatusCode> {
     if channel != app.config.channel {
         return Err(StatusCode::NOT_FOUND);
+    }
+    if !is_admin_bearer(&headers, &app.config.admin_token) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
     let req: EmitTestChunkReq = serde_json::from_slice(&body).unwrap_or_default();
     let count = req.count.unwrap_or(1).clamp(1, 30);
@@ -459,6 +650,7 @@ async fn get_swarm_origin_chunk(
 #[derive(Deserialize)]
 struct WsSwarmQuery {
     peer_id: Option<String>,
+    token: Option<String>,
     user_id: Option<String>,
     rtt_ms: Option<u16>,
     upload_kbps: Option<u32>,
@@ -475,6 +667,8 @@ enum WsSwarmInbound {
     },
     ReportBadChunk {
         suspect: String,
+        #[serde(default)]
+        session_token: Option<String>,
     },
     Ping,
 }
@@ -483,16 +677,37 @@ async fn ws_swarm_upgrade(
     State(app): State<AppState>,
     Path(channel): Path<String>,
     Query(query): Query<WsSwarmQuery>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if channel != app.config.channel {
         return (StatusCode::NOT_FOUND, "unknown channel").into_response();
     }
-    let peer_id = query
+    let Some(peer_id) = query
         .peer_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("peer-{}", now_unix_ms() % 1_000_000));
-    let user_id = query.user_id.filter(|s| !s.trim().is_empty());
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return (StatusCode::UNAUTHORIZED, "missing peer_id").into_response();
+    };
+    let token = query
+        .token
+        .as_deref()
+        .or_else(|| extract_session_token(&headers, HEADER_SWARM_TOKEN));
+    let authorized =
+        token.is_some_and(|t| lock_unpoison(&app.swarm_hub).verify_session_token(&peer_id, t));
+    if !authorized {
+        return (StatusCode::UNAUTHORIZED, "invalid swarm session token").into_response();
+    }
+
+    let user_id = query
+        .user_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .filter(|uid| !lock_unpoison(&app.chat).is_privileged_user(uid));
+    if let Some(ref uid) = user_id {
+        lock_unpoison(&app.swarm_hub).set_session_user_id_if_unset(&peer_id, uid.clone());
+    }
     let caps = PeerCapabilities {
         rtt_ms: query.rtt_ms.unwrap_or(25),
         upload_kbps: query.upload_kbps.unwrap_or(15_000),
@@ -501,7 +716,9 @@ async fn ws_swarm_upgrade(
         ..PeerCapabilities::default()
     };
 
-    ws.on_upgrade(move |socket| handle_ws_swarm_connection(app, socket, peer_id, user_id, caps))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_ws_swarm_connection(app, socket, peer_id, user_id, caps))
 }
 
 async fn handle_ws_swarm_connection(
@@ -512,7 +729,7 @@ async fn handle_ws_swarm_connection(
     caps: PeerCapabilities,
 ) {
     if let Some(ref uid) = user_id {
-        lock_unpoison(&app.chat).ensure_user(uid, uid, Role::Viewer);
+        let _ = lock_unpoison(&app.chat).ensure_unprivileged_user(uid, uid, Role::Viewer);
     }
 
     let (out_tx, mut out_rx) =
@@ -550,7 +767,20 @@ async fn handle_ws_swarm_connection(
                         WsSwarmInbound::Signal { to, payload } => {
                             lock_unpoison(&app.swarm_hub).relay_signal(&peer_id, &to, payload);
                         }
-                        WsSwarmInbound::ReportBadChunk { suspect } => {
+                        WsSwarmInbound::ReportBadChunk {
+                            suspect,
+                            session_token,
+                        } => {
+                            let valid_token = session_token.as_deref().is_some_and(|t| {
+                                lock_unpoison(&app.swarm_hub).verify_session_token(&peer_id, t)
+                            });
+                            if !valid_token {
+                                let _ = out_tx.try_send(SwarmWsOutbound::Text(
+                                    r#"{"type":"error","reason":"invalid session_token"}"#
+                                        .to_owned(),
+                                ));
+                                continue;
+                            }
                             let (quarantined, updates) = lock_unpoison(&app.swarm)
                                 .report_bad_chunk_with_updates(
                                     app.stream_id,
@@ -579,6 +809,7 @@ async fn handle_ws_swarm_connection(
         let (_, updates) = swarm.remove_peer_with_updates(app.stream_id, &peer_key);
         let mut hub = lock_unpoison(&app.swarm_hub);
         hub.unregister_ws(&peer_id);
+        hub.revoke_session_token(&peer_id);
         updates
     };
     app.dispatch_swarm_updates(leave_updates, None);
@@ -596,23 +827,18 @@ async fn ws_chat_upgrade(
     State(app): State<AppState>,
     Path(channel): Path<String>,
     Query(query): Query<WsChatQuery>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if channel != app.config.channel {
         return (StatusCode::NOT_FOUND, "unknown channel").into_response();
     }
-    let is_admin = query
-        .token
-        .as_deref()
-        .is_some_and(|t| t == app.config.admin_token);
-    let user_id = if is_admin {
-        "owner".to_owned()
-    } else {
-        query
-            .user_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("viewer-{}", now_unix_ms() % 1_000_000))
-    };
+    let is_admin = is_admin_bearer(&headers, &app.config.admin_token)
+        || query
+            .token
+            .as_deref()
+            .is_some_and(|t| ct_eq_secret(t, &app.config.admin_token));
+    let user_id = resolve_chat_user_id(&app, query.user_id, is_admin);
     let display_name = query
         .display_name
         .filter(|s| !s.trim().is_empty())
@@ -625,9 +851,11 @@ async fn ws_chat_upgrade(
         });
     let default_role = if is_admin { Role::Owner } else { Role::Viewer };
 
-    ws.on_upgrade(move |socket| {
-        handle_ws_connection(app, socket, user_id, display_name, default_role)
-    })
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| {
+            handle_ws_connection(app, socket, user_id, display_name, default_role)
+        })
 }
 
 async fn handle_ws_connection(
@@ -735,7 +963,8 @@ async fn handle_ws_connection(
 #[derive(Serialize)]
 struct ChannelInfoResponse {
     channel: String,
-    whip_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    whip_path: Option<String>,
     whep_path: String,
     ws_chat_path: String,
     dc_signaling_path: String,
@@ -755,8 +984,12 @@ struct ChannelInfoResponse {
     exported_clips: Vec<ClipSummary>,
 }
 
-async fn get_channel_info(State(app): State<AppState>) -> Json<ChannelInfoResponse> {
+async fn get_channel_info(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> Json<ChannelInfoResponse> {
     let ch = &app.config.channel;
+    let is_admin = is_admin_bearer(&headers, &app.config.admin_token);
     let ingest_protocol = app.active_ingest_protocol().map(|p| p.as_str());
     let ingest_stats = lock_unpoison(&app.ingest).snapshot();
     let (dvr_status, exported_clips) = {
@@ -766,7 +999,7 @@ async fn get_channel_info(State(app): State<AppState>) -> Json<ChannelInfoRespon
     let chat = lock_unpoison(&app.chat);
     Json(ChannelInfoResponse {
         channel: ch.clone(),
-        whip_path: format!("/whip/{}", app.config.stream_key),
+        whip_path: is_admin.then(|| format!("/whip/{}", app.config.stream_key)),
         whep_path: format!("/whep/{ch}"),
         ws_chat_path: format!("/ws/chat/{ch}"),
         dc_signaling_path: format!("/api/streams/{ch}/dc"),
@@ -780,7 +1013,7 @@ async fn get_channel_info(State(app): State<AppState>) -> Json<ChannelInfoRespon
         ingest_protocol,
         ingest_stats,
         dvr: dvr_status,
-        snapshot: chat.snapshot_for("owner"),
+        snapshot: chat.snapshot_for(if is_admin { "owner" } else { "" }),
         automod_words: chat.automod_words(),
         clips: chat.clips().to_vec(),
         exported_clips,
@@ -804,18 +1037,57 @@ struct CreateClipReq {
     title: Option<String>,
     duration_secs: Option<u16>,
     stream_pts_ms: Option<u64>,
-    user_id: Option<String>,
 }
 
-async fn create_clip_rest(
-    State(app): State<AppState>,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<ClipSummary>), (StatusCode, String)> {
+fn authenticate_clip_caller(app: &AppState, headers: &HeaderMap) -> Option<(String, Role)> {
+    if is_admin_bearer(headers, &app.config.admin_token) {
+        return Some(("owner".to_owned(), Role::Owner));
+    }
+    if let Some(tok) = extract_session_token(headers, HEADER_SESSION_TOKEN)
+        && let Some(uid) = app.verify_viewer_session(tok)
+        && !lock_unpoison(&app.chat).is_privileged_user(&uid)
+    {
+        return Some((uid, Role::Viewer));
+    }
+    if let Some(tok) = extract_session_token(headers, HEADER_SWARM_TOKEN)
+        && let Some((peer_id, bound_uid)) = lock_unpoison(&app.swarm_hub).find_peer_by_token(tok)
+    {
+        let uid = bound_uid
+            .filter(|u| !lock_unpoison(&app.chat).is_privileged_user(u))
+            .unwrap_or(peer_id);
+        return Some((uid, Role::Viewer));
+    }
+    None
+}
+
+async fn create_clip_rest(State(app): State<AppState>, request: Request) -> Response {
+    let Some((user_id, role)) = authenticate_clip_caller(&app, request.headers()) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            "authentication required to create clips",
+        )
+            .into_response();
+    };
+
+    let client_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if let Err(retry_after) = app.check_clip_rate_limit(client_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            "clip creation rate limit exceeded",
+        )
+            .into_response();
+    }
+
+    let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
     let req: CreateClipReq = serde_json::from_slice(&body).unwrap_or_default();
-    let user_id = req
-        .user_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "owner".to_owned());
     let title = req
         .title
         .filter(|s| !s.trim().is_empty())
@@ -827,12 +1099,18 @@ async fn create_clip_rest(
 
     let outcome = {
         let mut chat = lock_unpoison(&app.chat);
-        let role = if user_id == "owner" {
-            Role::Owner
-        } else {
-            Role::Viewer
-        };
-        chat.ensure_user(&user_id, &user_id, role);
+        if role == Role::Owner {
+            chat.ensure_user(&user_id, &user_id, Role::Owner);
+        } else if chat
+            .ensure_unprivileged_user(&user_id, &user_id, Role::Viewer)
+            .is_err()
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                "cannot create clip as privileged user",
+            )
+                .into_response();
+        }
         chat.handle_client_msg(
             &user_id,
             ClientMsg::CreateClip {
@@ -861,20 +1139,21 @@ async fn create_clip_rest(
                 _ => None,
             })
             .unwrap_or_else(|| "failed to create clip".to_owned());
-        return Err((StatusCode::BAD_REQUEST, reason));
+        return (StatusCode::BAD_REQUEST, reason).into_response();
     };
 
-    let summary = lock_unpoison(&app.dvr)
+    let Some(summary) = lock_unpoison(&app.dvr)
         .get_clip_bytes(clip_id, ClipFormat::Webm)
         .map(|(s, _)| s.clone())
-        .ok_or_else(|| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "exported clip missing from DVR store".to_owned(),
-            )
-        })?;
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "exported clip missing from DVR store",
+        )
+            .into_response();
+    };
 
-    Ok((StatusCode::CREATED, Json(summary)))
+    (StatusCode::CREATED, Json(summary)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1118,10 +1397,26 @@ async fn get_metrics_prometheus(State(app): State<AppState>) -> Response {
         .into_response()
 }
 
-fn is_admin_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = raw.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+fn extract_session_token<'a>(headers: &'a HeaderMap, custom_header: &str) -> Option<&'a str> {
     headers
-        .get(header::AUTHORIZATION)
+        .get(custom_header)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|token| token == expected_token)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_bearer_token(headers))
+}
+
+fn is_bearer_match(headers: &HeaderMap, expected_token: &str) -> bool {
+    extract_bearer_token(headers).is_some_and(|token| ct_eq_secret(token, expected_token))
+}
+
+fn is_admin_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
+    is_bearer_match(headers, expected_token)
 }

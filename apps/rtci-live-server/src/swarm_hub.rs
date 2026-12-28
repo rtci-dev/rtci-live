@@ -15,6 +15,8 @@ use rtci_swarm::{
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::state::ct_eq_secret;
+
 /// Bounded per-peer outbound WebSocket queue depth for `/ws/swarm/{channel}`.
 pub const SWARM_WS_QUEUE_CAPACITY: usize = 128;
 
@@ -27,9 +29,15 @@ pub enum SwarmWsOutbound {
     Binary(Vec<u8>),
 }
 
+struct SwarmPeerSession {
+    token: String,
+    user_id: Option<String>,
+}
+
 /// Manages live swarm signaling connections and signed origin chunk generation/caching.
 pub struct SwarmHub {
     peers: HashMap<String, mpsc::Sender<SwarmWsOutbound>>,
+    sessions: HashMap<String, SwarmPeerSession>,
     origin_cache: RingBuffer,
     next_gop: u32,
     next_frame: u16,
@@ -47,11 +55,66 @@ impl SwarmHub {
     pub fn new() -> Self {
         Self {
             peers: HashMap::new(),
+            sessions: HashMap::new(),
             origin_cache: RingBuffer::default_live(),
             next_gop: 1,
             next_frame: 0,
             frames_emitted: 0,
         }
+    }
+
+    /// Issues a session token for `peer_id`. Returns `false` if `peer_id` already holds
+    /// an active session token so another caller cannot hijack an existing peer.
+    pub fn issue_session(
+        &mut self,
+        peer_id: String,
+        token: String,
+        user_id: Option<String>,
+    ) -> bool {
+        if self.sessions.contains_key(&peer_id) {
+            return false;
+        }
+        self.sessions
+            .insert(peer_id, SwarmPeerSession { token, user_id });
+        true
+    }
+
+    /// Verifies `token` against the stored session token for `peer_id` in constant time.
+    pub fn verify_session_token(&self, peer_id: &str, token: &str) -> bool {
+        self.sessions
+            .get(peer_id)
+            .is_some_and(|session| ct_eq_secret(token, &session.token))
+    }
+
+    /// Looks up `(peer_id, bound_user_id)` by constant-time comparison against active swarm
+    /// session tokens.
+    pub fn find_peer_by_token(&self, token: &str) -> Option<(String, Option<String>)> {
+        let mut matched = None;
+        for (peer_id, session) in &self.sessions {
+            if ct_eq_secret(token, &session.token) {
+                matched = Some((peer_id.clone(), session.user_id.clone()));
+            }
+        }
+        matched
+    }
+
+    /// Returns the non-privileged `user_id` bound to `peer_id`, if any.
+    pub fn session_user_id(&self, peer_id: &str) -> Option<String> {
+        self.sessions.get(peer_id).and_then(|s| s.user_id.clone())
+    }
+
+    /// Binds a non-privileged `user_id` to an existing swarm peer session if not already set.
+    pub fn set_session_user_id_if_unset(&mut self, peer_id: &str, user_id: String) {
+        if let Some(session) = self.sessions.get_mut(peer_id)
+            && session.user_id.is_none()
+        {
+            session.user_id = Some(user_id);
+        }
+    }
+
+    /// Revokes the session token for `peer_id` upon disconnect or eviction.
+    pub fn revoke_session_token(&mut self, peer_id: &str) {
+        self.sessions.remove(peer_id);
     }
 
     /// Registers a peer's bounded live WebSocket outbound sender.

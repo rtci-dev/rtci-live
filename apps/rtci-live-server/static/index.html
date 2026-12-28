@@ -232,7 +232,7 @@
       <div class="controls-bar">
         <div class="stream-meta">
           <h2 id="streamTitle">rtci-live Broadcast</h2>
-          <small id="streamCategory">Technology • Powered by rtci 1.1 SFU + rtci-swarm</small>
+          <small id="streamCategory">Technology • Powered by rtci 1.6 SFU + rtci-swarm</small>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <button id="watchBtn" class="primary">Watch (WHEP)</button>
@@ -284,7 +284,7 @@
             <div class="field">
               <label>Stream Key / Bearer Token</label>
               <div class="copy-row">
-                <input id="streamKeyInput" value="dev-stream-key">
+                <input id="streamKeyInput" type="password" placeholder="Enter stream key">
                 <button id="copyKeyBtn">Copy</button>
               </div>
             </div>
@@ -348,7 +348,7 @@
   const $ = (id) => document.getElementById(id);
   let channelInfo = {
     channel: "live",
-    whip_path: "/whip/dev-stream-key",
+    whip_path: null,
     whep_path: "/whep/live",
     ws_chat_path: "/ws/chat/live",
     dc_signaling_path: "/api/streams/live/dc",
@@ -360,6 +360,7 @@
   let chatPc = null;
   let chatDc = null;
   let chatSessionSeq = 0;
+  let chatSessionToken = null;
   let myUserId = "viewer";
   let myRole = "viewer";
   let currentModes = {};
@@ -367,6 +368,7 @@
   let whepPc = null;
   let whepSessionUrl = null;
   let whepSessionId = null;
+  let whepSessionToken = null;
   let whepWatching = false;
   let whepReconnectTimer = null;
   let whepReconnectDelayMs = 1000;
@@ -414,10 +416,14 @@
   }
 
   function updateObsUrl() {
-    const key = $("streamKeyInput").value.trim() || "dev-stream-key";
+    const enteredKey = $("streamKeyInput").value.trim();
+    const key = enteredKey || "<stream-key>";
     const ch = channelInfo.channel || "live";
     const host = location.hostname || "127.0.0.1";
-    $("obsWhipUrl").value = `${location.origin}/whip/${key}`;
+    const whipPath = enteredKey
+      ? `/whip/${encodeURIComponent(enteredKey)}`
+      : (channelInfo.whip_path || `/whip/<stream-key>`);
+    $("obsWhipUrl").value = `${location.origin}${whipPath}`;
 
     if (channelInfo.rtmp_addr) {
       const rtmpPort = channelInfo.rtmp_addr.split(":").pop() || "1935";
@@ -442,7 +448,7 @@
 
   function applyMetadata(meta, ingestProtocol) {
     $("streamTitle").textContent = meta.title;
-    $("streamCategory").textContent = `${meta.category} • Channel /${meta.channel} • rtci 1.1 SFU + rtci-ingest + rtci-record + rtci-swarm`;
+    $("streamCategory").textContent = `${meta.category} • Channel /${meta.channel} • rtci 1.6 SFU + rtci-ingest + rtci-record + rtci-swarm`;
     $("viewersPill").textContent = `${meta.viewer_count} viewer${meta.viewer_count === 1 ? "" : "s"}`;
     $("liveDot").classList.toggle("live", !!meta.is_live);
     $("livePill").classList.toggle("live", !!meta.is_live);
@@ -540,6 +546,7 @@
         { method: "POST", headers, body: pc.localDescription.sdp }
       );
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      chatSessionToken = r.headers.get("X-Session-Token") || null;
       await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
       await openPromise;
       if (seq !== chatSessionSeq) { pc.close(); return; }
@@ -789,14 +796,22 @@
   $("clipBtn").onclick = async () => {
     const pts = Math.round(($("remoteVideo").currentTime || 0) * 1000);
     try {
+      const headers = { "Content-Type": "application/json" };
+      const adminTok = $("adminTokenInput").value.trim();
+      if (adminTok) {
+        headers["Authorization"] = `Bearer ${adminTok}`;
+      } else if (chatSessionToken) {
+        headers["X-Session-Token"] = chatSessionToken;
+      } else if (swarmClient && swarmClient.sessionToken) {
+        headers["X-Swarm-Token"] = swarmClient.sessionToken;
+      }
       const r = await fetch("/api/clips", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           title: "Live Highlight",
           stream_pts_ms: pts,
           duration_secs: 30,
-          user_id: myUserId || "viewer",
         }),
       });
       if (r.ok) {
@@ -863,6 +878,7 @@
     const bufferedCandidates = [];
     let sessionUrl = null;
     let sessionEtag = null;
+    let sessionToken = null;
 
     const sendTrickleCandidate = (candidate) => {
       if (!sessionUrl || !pc.localDescription) return;
@@ -870,6 +886,7 @@
       if (!frag) return;
       const headers = { "Content-Type": "application/trickle-ice-sdpfrag" };
       if (bearerToken) headers["Authorization"] = `Bearer ${bearerToken}`;
+      if (sessionToken) headers["X-Whep-Token"] = sessionToken;
       if (sessionEtag) headers["If-Match"] = sessionEtag;
       fetch(sessionUrl, { method: "PATCH", headers, body: frag }).catch(() => {});
     };
@@ -897,6 +914,7 @@
       if (r.status !== 201) throw new Error(`${url} failed: HTTP ${r.status} ${await r.text()}`);
       sessionUrl = new URL(r.headers.get("Location"), location.href).toString();
       sessionEtag = r.headers.get("ETag") || "*";
+      sessionToken = r.headers.get("X-Whep-Token") || null;
       await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
       // Trickle any candidates gathered after initial SDP snapshot
       while (bufferedCandidates.length > 0) {
@@ -905,7 +923,7 @@
           sendTrickleCandidate(c);
         }
       }
-      return sessionUrl;
+      return { sessionUrl, sessionToken };
     }
     throw new Error("Timed out waiting for stream");
   }
@@ -969,7 +987,12 @@
     stopLiveEdgeMonitor();
     try {
       if (whepPc) { whepPc.close(); whepPc = null; }
-      if (whepSessionUrl) { fetch(whepSessionUrl, { method: "DELETE" }).catch(() => {}); whepSessionUrl = null; }
+      if (whepSessionUrl) {
+        const delHeaders = whepSessionToken ? { "X-Whep-Token": whepSessionToken } : {};
+        fetch(whepSessionUrl, { method: "DELETE", headers: delHeaders }).catch(() => {});
+        whepSessionUrl = null;
+        whepSessionToken = null;
+      }
       $("playerStatePill").textContent = "Connecting WHEP...";
       const pc = new RTCPeerConnection(getRtcConfig());
       whepPc = pc;
@@ -1001,8 +1024,10 @@
           scheduleWhepReconnect(pc.connectionState);
         }
       };
-      whepSessionUrl = await exchangeSdp(pc, channelInfo.whep_path, null);
+      const whepRes = await exchangeSdp(pc, channelInfo.whep_path, null);
       if (pc !== whepPc) return;
+      whepSessionUrl = whepRes.sessionUrl;
+      whepSessionToken = whepRes.sessionToken;
       whepSessionId = whepSessionUrl.split("/").pop();
       $("playerStatePill").textContent = `Connected (${whepSessionId})`;
       startLiveEdgeMonitor();
@@ -1022,15 +1047,22 @@
   $("layerSelect").onchange = () => {
     const rid = $("layerSelect").value;
     $("layerBadge").textContent = `Layer: ${rid || "auto"}`;
-    if (whepSessionId) {
-      fetch(`/api/whep/${whepSessionId}/layer?rid=${encodeURIComponent(rid)}`, { method: "POST" });
+    if (whepSessionId && whepSessionToken) {
+      fetch(`/api/whep/${whepSessionId}/layer?rid=${encodeURIComponent(rid)}`, {
+        method: "POST",
+        headers: { "X-Whep-Token": whepSessionToken },
+      });
     }
   };
 
   // Browser WHIP Publish
   async function startPublish(screen) {
     try {
-      const key = $("streamKeyInput").value.trim() || "dev-stream-key";
+      const key = $("streamKeyInput").value.trim();
+      if (!key) {
+        $("publishStatus").textContent = "Error: enter Stream Key first";
+        return;
+      }
       localStream = screen
         ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
         : await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: true });
@@ -1050,7 +1082,8 @@
         });
       }
       $("publishStatus").textContent = "Publishing...";
-      whipSessionUrl = await exchangeSdp(whipPc, `/whip/${encodeURIComponent(key)}`, key);
+      const whipRes = await exchangeSdp(whipPc, `/whip/${encodeURIComponent(key)}`, key);
+      whipSessionUrl = whipRes.sessionUrl;
       $("publishStatus").textContent = "LIVE (WHIP)";
       $("publishStatus").classList.add("live");
       $("stopPublishBtn").disabled = false;
@@ -1062,9 +1095,10 @@
   $("publishCamBtn").onclick = () => startPublish(false);
   $("publishScreenBtn").onclick = () => startPublish(true);
   $("stopPublishBtn").onclick = async () => {
-    const key = $("streamKeyInput").value.trim() || "dev-stream-key";
+    const key = $("streamKeyInput").value.trim();
     if (whipSessionUrl) {
-      await fetch(whipSessionUrl, { method: "DELETE", headers: { Authorization: `Bearer ${key}` } }).catch(() => {});
+      const delHeaders = key ? { Authorization: `Bearer ${key}` } : {};
+      await fetch(whipSessionUrl, { method: "DELETE", headers: delHeaders }).catch(() => {});
       whipSessionUrl = null;
     }
     if (whipPc) { whipPc.close(); whipPc = null; }
@@ -1077,14 +1111,19 @@
 
   $("emitSwarmChunkBtn").onclick = async () => {
     try {
+      const headers = { "Content-Type": "application/json" };
+      const adminTok = $("adminTokenInput").value.trim();
+      if (adminTok) headers["Authorization"] = `Bearer ${adminTok}`;
       const r = await fetch(`/api/streams/${encodeURIComponent(channelInfo.channel)}/swarm/emit-test-chunk`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ count: 1 })
       });
       if (r.ok) {
         const res = await r.json();
         appendSystem(`Emitted signed swarm chunk GOP ${res.latest_gop} frame ${res.latest_frame} to ${res.delivered_to_seeds} seed peer(s).`);
+      } else if (r.status === 401) {
+        appendError("Admin token required to emit test swarm chunks.");
       }
     } catch (e) {
       console.error("emit chunk failed", e);
@@ -1248,6 +1287,7 @@
     constructor() {
       this.peerId = "peer-" + Math.random().toString(36).slice(2, 10);
       this.userId = myUserId;
+      this.sessionToken = null;
       this.ws = null;
       this.streamId = null;
       this.assignment = null;
@@ -1281,17 +1321,51 @@
       }
     }
 
-    connectWs() {
+    async connectWs() {
       if (this.ws) { try { this.ws.close(); } catch {} this.ws = null; }
+      try {
+        const regRes = await fetch(
+          `/api/streams/${encodeURIComponent(channelInfo.channel)}/swarm/register`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              peer_id: this.peerId,
+              user_id: this.userId || null,
+              capabilities: {
+                rtt_ms: this.stats.rtt_ms,
+                upload_kbps: this.stats.upload_kbps,
+                metered: false,
+                layer_id: 1,
+              },
+            }),
+          }
+        );
+        if (!regRes.ok) {
+          if (regRes.status === 409) {
+            this.peerId = "peer-" + Math.random().toString(36).slice(2, 10);
+          }
+          setTimeout(() => this.connectWs(), 2500);
+          return;
+        }
+        const reg = await regRes.json();
+        this.sessionToken = reg.session_token;
+        this.assignment = reg;
+      } catch {
+        setTimeout(() => this.connectWs(), 2500);
+        return;
+      }
+
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const wsPath = channelInfo.ws_swarm_path || `/ws/swarm/${channelInfo.channel}`;
-      const qs = `peer_id=${encodeURIComponent(this.peerId)}&user_id=${encodeURIComponent(this.userId || "")}`;
+      const qs = `peer_id=${encodeURIComponent(this.peerId)}&token=${encodeURIComponent(this.sessionToken)}&user_id=${encodeURIComponent(this.userId || "")}`;
       const ws = new WebSocket(`${proto}//${location.host}${wsPath}?${qs}`);
       ws.binaryType = "arraybuffer";
       this.ws = ws;
 
       ws.onopen = () => this.updateHud();
       ws.onclose = () => {
+        this.sessionToken = null;
         this.updateHud();
         setTimeout(() => this.connectWs(), 2500);
       };
@@ -1596,7 +1670,11 @@
         const valid = await this.verifyChunk(msg.chunk);
         if (!valid) {
           this.stats.dropped_invalid += 1;
-          this.sendWsJson({ type: "report_bad_chunk", suspect: remoteId });
+          this.sendWsJson({
+            type: "report_bad_chunk",
+            suspect: remoteId,
+            session_token: this.sessionToken,
+          });
           this.updateHud();
           return;
         }
@@ -1681,13 +1759,17 @@
     }
 
     async sendHeartbeat() {
-      if (!this.assignment) return;
+      if (!this.assignment || !this.sessionToken) return;
       try {
         const r = await fetch(`/api/streams/${encodeURIComponent(channelInfo.channel)}/swarm/heartbeat`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Swarm-Token": this.sessionToken,
+          },
           body: JSON.stringify({
             peer_id: this.peerId,
+            session_token: this.sessionToken,
             user_id: this.userId || null,
             rtt_ms: this.stats.rtt_ms,
             upload_kbps: this.stats.upload_kbps,

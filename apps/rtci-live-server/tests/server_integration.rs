@@ -261,6 +261,7 @@ async fn swarm_signaling_mod_rest_and_dc_offer_work() {
     );
 
     // Register 2 peers & send heartbeat reporting 80% P2P offload
+    let mut tokens = std::collections::HashMap::new();
     for peer in ["seed-a", "viewer-b"] {
         let reg = app
             .clone()
@@ -281,6 +282,18 @@ async fn swarm_signaling_mod_rest_and_dc_offer_work() {
             .await
             .unwrap();
         assert_eq!(reg.status(), StatusCode::OK);
+        let reg_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(reg.into_body(), 1 << 16)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let token = reg_json["session_token"]
+            .as_str()
+            .expect("session_token on swarm register")
+            .to_owned();
+        assert_eq!(token.len(), 64);
+        tokens.insert(peer, token);
     }
 
     let hb = app
@@ -293,6 +306,7 @@ async fn swarm_signaling_mod_rest_and_dc_offer_work() {
                 .body(Body::from(
                     serde_json::json!({
                         "peer_id": "viewer-b",
+                        "session_token": tokens["viewer-b"],
                         "rtt_ms": 18,
                         "upload_kbps": 15000,
                         "stats": {
@@ -396,6 +410,7 @@ async fn channel_info_mod_polls_and_predictions_rest_endpoints() {
             .unwrap();
     assert_eq!(ch_json["channel"], "live");
     assert_eq!(ch_json["whep_path"], "/whep/live");
+    assert!(ch_json.get("whip_path").is_none());
 
     let poll = app
         .clone()

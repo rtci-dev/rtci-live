@@ -1,11 +1,13 @@
 //! Shared server configuration, state, and background drivers.
 
-use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rand::RngCore;
 use rtci_live_chat::{ChatEngine, ClientMsg, ClipMarker, Role, ServerEvent};
 use rtci_sfu::sfu::SfuConfig;
 use rtci_stream_driver::runtime::{AsyncUdpSocket, Runtime, TokioRuntime};
@@ -16,6 +18,8 @@ use rtci_whip::Protocol;
 use rtci_whip::link::IceServer;
 use rtci_whip::server::Endpoint;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, broadcast, mpsc};
 
@@ -31,8 +35,35 @@ use crate::swarm_hub::{SwarmHub, hex_encode};
 
 const METRICS_CACHE_TTL: Duration = Duration::from_millis(500);
 const SWARM_COALESCE_WINDOW: Duration = Duration::from_millis(25);
+/// Maximum number of `POST /api/clips` requests allowed per IP within `CLIP_RATE_LIMIT_WINDOW`.
+pub const CLIP_RATE_LIMIT_MAX: usize = 5;
+/// Sliding window duration for per-IP `POST /api/clips` rate limiting.
+pub const CLIP_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_RATE_LIMIT_IPS: usize = 4096;
+const MAX_TRACKED_VIEWER_SESSIONS: usize = 16_384;
+
+/// Constant-time secret equality check using SHA-256 + `subtle::ConstantTimeEq`.
+///
+/// Always returns `false` if `expected` is empty so empty secrets can never authenticate.
+pub fn ct_eq_secret(given: &str, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let given_hash = Sha256::digest(given.as_bytes());
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    bool::from(given_hash.as_slice().ct_eq(expected_hash.as_slice()))
+        && bool::from(given.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+/// Generates a cryptographically random lowercase hex secret of `num_bytes` random bytes.
+pub fn generate_secret_token(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::rng().fill_bytes(&mut buf);
+    hex_encode(&buf)
+}
 
 type UserWsSenderMap = HashMap<String, Vec<(u64, mpsc::Sender<String>)>>;
+type ViewerSessionMap = HashMap<[u8; 32], (String, String)>;
 
 /// Video simulcast/single-layer bitrate entry for `/api/metrics`.
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +92,7 @@ pub struct MetricsSnapshot {
 }
 
 /// Runtime configuration for `rtci-live-server`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// HTTP/WebSocket listen address.
     pub http_addr: SocketAddr,
@@ -89,6 +120,36 @@ pub struct ServerConfig {
     pub max_seed_peers: usize,
 }
 
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("http_addr", &self.http_addr)
+            .field("udp_addr", &self.udp_addr)
+            .field("dc_udp_addr", &self.dc_udp_addr)
+            .field("rtmp_addr", &self.rtmp_addr)
+            .field("srt_addr", &self.srt_addr)
+            .field("channel", &self.channel)
+            .field("stream_key", &"<redacted>")
+            .field("admin_token", &"<redacted>")
+            .field("title", &self.title)
+            .field("category", &self.category)
+            .field("ice_servers", &self.ice_servers)
+            .field("max_seed_peers", &self.max_seed_peers)
+            .finish()
+    }
+}
+
+impl ServerConfig {
+    /// Resolves an optional CLI/env secret, generating a fresh 256-bit ephemeral secret when unset
+    /// or blank. Returns `(secret, was_ephemeral)`.
+    pub fn resolve_secret(provided: Option<String>) -> (String, bool) {
+        match provided.filter(|s| !s.trim().is_empty()) {
+            Some(s) => (s, false),
+            None => (generate_secret_token(32), true),
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -98,8 +159,8 @@ impl Default for ServerConfig {
             rtmp_addr: None,
             srt_addr: None,
             channel: "live".to_owned(),
-            stream_key: "dev-stream-key".to_owned(),
-            admin_token: "dev-admin-token".to_owned(),
+            stream_key: generate_secret_token(32),
+            admin_token: generate_secret_token(32),
             title: "rtci-live Broadcast".to_owned(),
             category: "Technology".to_owned(),
             ice_servers: Vec::new(),
@@ -141,6 +202,9 @@ pub struct AppState {
     metrics_cache: Arc<RwLock<Option<(Instant, MetricsSnapshot)>>>,
     rtmp_listener: Arc<Mutex<Option<TcpListener>>>,
     srt_socket: Arc<Mutex<Option<UdpSocket>>>,
+    whep_tokens: Arc<Mutex<HashMap<String, String>>>,
+    viewer_sessions: Arc<Mutex<ViewerSessionMap>>,
+    clip_rate_limiter: Arc<Mutex<HashMap<IpAddr, VecDeque<Instant>>>>,
 }
 
 /// Helper to lock a mutex recovering gracefully on poison.
@@ -208,7 +272,7 @@ impl AppState {
             "/whip/",
         )
         .with_ice_servers(ice_servers.clone())
-        .with_bearer_auth(move |given| given == whip_key);
+        .with_bearer_auth(move |given| ct_eq_secret(given, &whip_key));
 
         let whep_endpoint = Endpoint::new(
             Protocol::Whep,
@@ -264,9 +328,106 @@ impl AppState {
             metrics_cache: Arc::new(RwLock::new(None)),
             rtmp_listener: Arc::new(Mutex::new(rtmp_listener)),
             srt_socket: Arc::new(Mutex::new(srt_socket)),
+            whep_tokens: Arc::new(Mutex::new(HashMap::new())),
+            viewer_sessions: Arc::new(Mutex::new(HashMap::new())),
+            clip_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         };
 
         Ok((state, driver, dc_socket))
+    }
+
+    /// Issues and stores a cryptographically random per-session token for a WHEP subscriber.
+    pub fn issue_whep_token(&self, session_id: String) -> String {
+        let token = generate_secret_token(32);
+        lock_unpoison(&self.whep_tokens).insert(session_id, token.clone());
+        token
+    }
+
+    /// Verifies a WHEP session token in constant time.
+    pub fn verify_whep_token(&self, session_id: &str, token: &str) -> bool {
+        let guard = lock_unpoison(&self.whep_tokens);
+        guard
+            .get(session_id)
+            .is_some_and(|expected| ct_eq_secret(token, expected))
+    }
+
+    /// Revokes a WHEP session token when a subscriber tears down its session.
+    pub fn revoke_whep_token(&self, session_id: &str) {
+        lock_unpoison(&self.whep_tokens).remove(session_id);
+    }
+
+    /// Issues and stores a cryptographically random viewer session token bound to `user_id`.
+    pub fn issue_viewer_session(&self, user_id: String) -> String {
+        let token = generate_secret_token(32);
+        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let mut sessions = lock_unpoison(&self.viewer_sessions);
+        if sessions.len() >= MAX_TRACKED_VIEWER_SESSIONS
+            && let Some(evict_key) = sessions.keys().next().copied()
+        {
+            sessions.remove(&evict_key);
+        }
+        sessions.insert(key, (token.clone(), user_id));
+        token
+    }
+
+    /// Verifies a viewer session token in constant time and returns its bound `user_id`.
+    pub fn verify_viewer_session(&self, token: &str) -> Option<String> {
+        if token.is_empty() {
+            return None;
+        }
+        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let sessions = lock_unpoison(&self.viewer_sessions);
+        sessions
+            .get(&key)
+            .and_then(|(expected, user_id)| ct_eq_secret(token, expected).then(|| user_id.clone()))
+    }
+
+    /// Checks and records a per-IP sliding-window rate limit for `POST /api/clips`.
+    ///
+    /// Returns `Ok(())` if allowed, or `Err(retry_after_secs)` if the IP exceeded
+    /// [`CLIP_RATE_LIMIT_MAX`] requests within [`CLIP_RATE_LIMIT_WINDOW`].
+    pub fn check_clip_rate_limit(&self, ip: IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut limiter = lock_unpoison(&self.clip_rate_limiter);
+
+        if limiter.len() >= MAX_TRACKED_RATE_LIMIT_IPS && !limiter.contains_key(&ip) {
+            limiter.retain(|_, times| {
+                while times
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) >= CLIP_RATE_LIMIT_WINDOW)
+                {
+                    times.pop_front();
+                }
+                !times.is_empty()
+            });
+            if limiter.len() >= MAX_TRACKED_RATE_LIMIT_IPS
+                && let Some(evict_ip) = limiter.keys().next().copied()
+            {
+                limiter.remove(&evict_ip);
+            }
+        }
+
+        let entries = limiter.entry(ip).or_default();
+        while entries
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= CLIP_RATE_LIMIT_WINDOW)
+        {
+            entries.pop_front();
+        }
+        if entries.len() >= CLIP_RATE_LIMIT_MAX {
+            let retry_after = entries
+                .front()
+                .map(|oldest| {
+                    CLIP_RATE_LIMIT_WINDOW
+                        .saturating_sub(now.duration_since(*oldest))
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or(1);
+            return Err(retry_after);
+        }
+        entries.push_back(now);
+        Ok(())
     }
 
     /// Returns the hex-encoded 32-byte Ed25519 origin public key.
@@ -793,6 +954,12 @@ impl AppState {
                     let (evicted, updates) =
                         lock_unpoison(&bg_state.swarm).evict_stale_with_updates(now_ms);
                     if !evicted.is_empty() {
+                        {
+                            let mut hub = lock_unpoison(&bg_state.swarm_hub);
+                            for (_, pid) in &evicted {
+                                hub.revoke_session_token(pid.as_str());
+                            }
+                        }
                         bg_state.dispatch_swarm_updates(updates, None);
                     }
                     bg_state.sync_stream_metadata();

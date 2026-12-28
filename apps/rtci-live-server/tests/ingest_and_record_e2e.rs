@@ -78,7 +78,11 @@ async fn spawn_ingest_server() -> RunningServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
     let http_addr = listener.local_addr().expect("http local_addr");
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
 
     RunningServer {
@@ -609,16 +613,19 @@ async fn rtmp_ingest_auth_media_dvr_and_clip_download_e2e() {
             .starts_with("v=0")
     );
 
-    // 3. Create a clip via POST /api/clips and verify real WebM & fMP4 downloads!
+    // 3. Create a clip via authenticated POST /api/clips and verify real WebM & fMP4 downloads!
+    let viewer_session = server.state.issue_viewer_session("viewer-rtmp".to_owned());
     let (clip_status, _, clip_body) = http_request(
         server.http_addr,
         Method::POST,
         "/api/clips",
-        &[("content-type", "application/json")],
+        &[
+            ("content-type", "application/json"),
+            ("x-session-token", &viewer_session),
+        ],
         serde_json::json!({
             "title": "RTMP Clutch Moment",
-            "duration_secs": 30,
-            "user_id": "viewer-rtmp"
+            "duration_secs": 30
         })
         .to_string()
         .into_bytes(),
@@ -963,12 +970,15 @@ async fn srt_mpegts_ingest_and_clip_export_e2e() {
             .starts_with("v=0")
     );
 
-    // Export clip from the SRT DVR buffer and validate both WebM and fMP4.
+    // Export clip from the SRT DVR buffer (authenticated) and validate both WebM and fMP4.
     let (status, _, body) = http_request(
         server.http_addr,
         Method::POST,
         "/api/clips",
-        &[("content-type", "application/json")],
+        &[
+            ("content-type", "application/json"),
+            ("authorization", "Bearer secret-admin-token"),
+        ],
         serde_json::json!({ "title": "SRT Highlight", "duration_secs": 15 })
             .to_string()
             .into_bytes(),

@@ -8,7 +8,7 @@ use rtci_live_server::{AppState, ServerConfig, build_router};
 #[derive(Parser, Debug)]
 #[command(
     name = "rtci-live-server",
-    about = "Sub-second WebRTC live broadcast server on rtci 1.1 (WHIP ingest, WHEP/SFU playback, P2P swarm tracker, authoritative moderated chat)"
+    about = "Sub-second WebRTC live broadcast server on rtci 1.6 (WHIP ingest, WHEP/SFU playback, P2P swarm tracker, authoritative moderated chat)"
 )]
 struct Cli {
     /// HTTP & WebSocket listen address.
@@ -29,12 +29,12 @@ struct Cli {
     /// Public channel slug (used in /whep/<channel>, /ws/chat/<channel>, /api/streams/<channel>/swarm).
     #[arg(long, env = "RTCI_LIVE_CHANNEL", default_value = "live")]
     channel: String,
-    /// Streamer WHIP stream key & bearer token.
-    #[arg(long, env = "RTCI_LIVE_STREAM_KEY", default_value = "dev-stream-key")]
-    stream_key: String,
-    /// Streamer Owner/Moderator bearer token for /api/mod/* and Owner chat privileges.
-    #[arg(long, env = "RTCI_LIVE_ADMIN_TOKEN", default_value = "dev-admin-token")]
-    admin_token: String,
+    /// Streamer WHIP stream key & bearer token (ephemeral random secret generated if unset).
+    #[arg(long, env = "RTCI_LIVE_STREAM_KEY")]
+    stream_key: Option<String>,
+    /// Streamer Owner/Moderator bearer token for /api/mod/* and Owner chat privileges (ephemeral random secret generated if unset).
+    #[arg(long, env = "RTCI_LIVE_ADMIN_TOKEN")]
+    admin_token: Option<String>,
     /// Initial stream title.
     #[arg(long, env = "RTCI_LIVE_TITLE", default_value = "rtci-live Broadcast")]
     title: String,
@@ -54,6 +54,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
 
+    let (stream_key, stream_key_ephemeral) = ServerConfig::resolve_secret(cli.stream_key);
+    let (admin_token, admin_token_ephemeral) = ServerConfig::resolve_secret(cli.admin_token);
+
     let config = ServerConfig {
         http_addr: cli.http,
         udp_addr: cli.udp,
@@ -61,8 +64,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rtmp_addr: cli.rtmp_addr,
         srt_addr: cli.srt_addr,
         channel: cli.channel,
-        stream_key: cli.stream_key,
-        admin_token: cli.admin_token,
+        stream_key,
+        admin_token,
         title: cli.title,
         category: cli.category,
         ice_servers: cli.ice_server,
@@ -78,22 +81,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     log::info!("rtci-live-server listening on http://{bound_http}");
     log::info!(
-        "  WHIP ingest : http://{bound_http}/whip/{} (Authorization: Bearer {})",
-        config.stream_key,
-        config.stream_key
+        "  WHIP ingest : http://{bound_http}/whip/<stream_key> (Authorization: Bearer <stream_key>; {})",
+        if stream_key_ephemeral {
+            "ephemeral random key generated — set RTCI_LIVE_STREAM_KEY to configure"
+        } else {
+            "configured via CLI/env"
+        }
+    );
+    log::info!(
+        "  Admin auth  : {}",
+        if admin_token_ephemeral {
+            "ephemeral random token generated — set RTCI_LIVE_ADMIN_TOKEN to configure"
+        } else {
+            "configured via CLI/env"
+        }
     );
     if let Some(rtmp) = state.rtmp_addr {
         log::info!(
-            "  RTMP ingest : rtmp://{rtmp}/{} (Stream Key: {})",
-            config.channel,
-            config.stream_key
+            "  RTMP ingest : rtmp://{rtmp}/{} (Stream Key: <redacted>)",
+            config.channel
         );
     }
     if let Some(srt) = state.srt_addr {
         log::info!(
-            "  SRT ingest  : srt://{srt}?streamid=#!::r={}/{},m=publish",
-            config.channel,
-            config.stream_key
+            "  SRT ingest  : srt://{srt}?streamid=#!::r={}/<stream_key>,m=publish",
+            config.channel
         );
     }
     log::info!(
@@ -118,6 +130,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.dc_udp_addr
     );
 
-    axum::serve(listener, router).await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

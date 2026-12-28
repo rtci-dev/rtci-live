@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use crate::media_pipeline::{
     AssembledFrame, GopChunkAccumulator, MediaCodec, MediaFrameAssembler, ReadySwarmChunk,
 };
-use crate::state::{AppState, lock_unpoison};
+use crate::state::{AppState, ct_eq_secret, lock_unpoison};
 
 /// Active broadcast ingest protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -217,7 +217,7 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
                     app: rtmp_app,
                     stream_key,
                 } => {
-                    if stream_key == app.config.stream_key {
+                    if ct_eq_secret(&stream_key, &app.config.stream_key) {
                         if !authorized {
                             authorized = true;
                             lock_unpoison(&app.ingest).on_session_start(IngestProtocol::Rtmp);
@@ -228,9 +228,7 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
                             );
                         }
                     } else {
-                        log::warn!(
-                            "RTMP publisher rejected from {peer_addr}: invalid stream key '{stream_key}'"
-                        );
+                        log::warn!("RTMP publisher rejected from {peer_addr}: invalid stream key");
                         lock_unpoison(&app.ingest).on_auth_rejected(IngestProtocol::Rtmp);
                         app.invalidate_metrics_cache();
                         rejected = true;
@@ -343,7 +341,7 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                 while let Some(ev) = session.ingest.poll_event() {
                     match ev {
                         IngestEvent::StreamPublished { app: srt_app, stream_key } => {
-                            if stream_key == app.config.stream_key {
+                            if ct_eq_secret(&stream_key, &app.config.stream_key) {
                                 if !session.authorized {
                                     session.authorized = true;
                                     lock_unpoison(&app.ingest).on_session_start(IngestProtocol::Srt);
@@ -353,7 +351,7 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                                 }
                             } else {
                                 log::warn!(
-                                    "SRT publisher rejected from {peer_addr}: invalid stream key '{stream_key}'"
+                                    "SRT publisher rejected from {peer_addr}: invalid stream key"
                                 );
                                 lock_unpoison(&app.ingest).on_auth_rejected(IngestProtocol::Srt);
                                 app.invalidate_metrics_cache();
@@ -390,23 +388,15 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                     app.sfu_notify.notify_one();
                 }
 
-                // If caller completed handshake without providing a Stream ID, reject unless
-                // stream_key is explicitly empty.
+                // If caller completed handshake without providing a valid Stream ID, reject.
                 if !rejected
                     && session.ingest.state() == SrtState::Connected
                     && !session.authorized
                 {
-                    if app.config.stream_key.is_empty() {
-                        session.authorized = true;
-                        lock_unpoison(&app.ingest).on_session_start(IngestProtocol::Srt);
-                        app.begin_external_ingest(IngestProtocol::Srt);
-                        app.sync_stream_metadata();
-                    } else {
-                        log::warn!("SRT publisher rejected from {peer_addr}: missing SRT Stream ID");
-                        lock_unpoison(&app.ingest).on_auth_rejected(IngestProtocol::Srt);
-                        app.invalidate_metrics_cache();
-                        rejected = true;
-                    }
+                    log::warn!("SRT publisher rejected from {peer_addr}: missing SRT Stream ID");
+                    lock_unpoison(&app.ingest).on_auth_rejected(IngestProtocol::Srt);
+                    app.invalidate_metrics_cache();
+                    rejected = true;
                 }
 
                 if rejected {

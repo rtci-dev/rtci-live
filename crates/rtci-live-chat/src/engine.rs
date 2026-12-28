@@ -104,15 +104,54 @@ impl ChatEngine {
     }
 
     /// Ensures a user exists with at least the specified default role if not already present.
+    ///
+    /// Never overwrites a staff (`Owner`/`Moderator`) user's display name when called with a
+    /// non-staff `default_role`.
     pub fn ensure_user(&mut self, user_id: &str, display_name: &str, default_role: Role) {
         self.users
             .entry(user_id.to_owned())
             .and_modify(|u| {
-                if !display_name.trim().is_empty() {
+                if !display_name.trim().is_empty()
+                    && (default_role.is_staff() || !u.role.is_staff())
+                {
                     u.display_name = display_name.trim().to_owned();
                 }
             })
             .or_insert_with(|| UserProfile::new(user_id, display_name, default_role));
+    }
+
+    /// Returns `true` if `user_id` matches a reserved privileged identifier (`owner`,
+    /// `broadcaster`, `moderator`, `admin`) or any existing staff user (`Owner`/`Moderator`),
+    /// compared case-insensitively.
+    pub fn is_privileged_user(&self, user_id: &str) -> bool {
+        let trimmed = user_id.trim();
+        if trimmed.eq_ignore_ascii_case("owner")
+            || trimmed.eq_ignore_ascii_case("broadcaster")
+            || trimmed.eq_ignore_ascii_case("moderator")
+            || trimmed.eq_ignore_ascii_case("admin")
+        {
+            return true;
+        }
+        self.users
+            .iter()
+            .any(|(id, profile)| profile.role.is_staff() && id.eq_ignore_ascii_case(trimmed))
+    }
+
+    /// Registers or refreshes an unprivileged user (`Guest`, `Viewer`, `Subscriber`, or `Vip`).
+    ///
+    /// Rejects attempts to bind to reserved or existing privileged (`Owner`/`Moderator`) user IDs
+    /// or to supply a staff `default_role`.
+    pub fn ensure_unprivileged_user(
+        &mut self,
+        user_id: &str,
+        display_name: &str,
+        default_role: Role,
+    ) -> Result<(), RejectCode> {
+        if default_role.is_staff() || self.is_privileged_user(user_id) {
+            return Err(RejectCode::Unauthorized);
+        }
+        self.ensure_user(user_id, display_name, default_role);
+        Ok(())
     }
 
     /// Looks up a user profile.
@@ -1847,7 +1886,7 @@ mod tests {
             "viewer1",
             ClientMsg::RedeemReward {
                 reward_id: "highlight".into(),
-                note: Some("Shoutout to rtci 1.1!".into()),
+                note: Some("Shoutout to rtci 1.6!".into()),
             },
             7_000,
         );
@@ -2188,5 +2227,50 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn protects_privileged_user_ids_from_unauthenticated_binding() {
+        let mut engine = setup_engine();
+
+        // Reserved IDs and existing Owner/Moderator IDs are detected case-insensitively
+        for id in [
+            "owner",
+            "OWNER",
+            "Owner",
+            "broadcaster",
+            "Broadcaster",
+            "moderator",
+            "admin",
+            "mod1",
+            "MOD1",
+        ] {
+            assert!(
+                engine.is_privileged_user(id),
+                "expected '{id}' to be classified as privileged"
+            );
+            assert_eq!(
+                engine.ensure_unprivileged_user(id, "Impostor", Role::Viewer),
+                Err(RejectCode::Unauthorized)
+            );
+        }
+
+        // Calling ensure_user with Viewer role must not clobber Owner/Moderator display names
+        let orig_owner_name = engine.user("owner").unwrap().display_name.clone();
+        engine.ensure_user("owner", "HijackedName", Role::Viewer);
+        assert_eq!(engine.user("owner").unwrap().display_name, orig_owner_name);
+
+        // Regular viewer IDs remain permitted
+        assert!(!engine.is_privileged_user("alice"));
+        assert!(
+            engine
+                .ensure_unprivileged_user("alice", "Alice", Role::Viewer)
+                .is_ok()
+        );
+        // Staff role cannot be passed to ensure_unprivileged_user
+        assert_eq!(
+            engine.ensure_unprivileged_user("alice", "Alice", Role::Moderator),
+            Err(RejectCode::Unauthorized)
+        );
     }
 }

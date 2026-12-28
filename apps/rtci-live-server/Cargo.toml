@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Single-binary low-latency live broadcast server on rtci 1.1 (WHIP ingest, WHEP/rtci-sfu playback, authoritative chat & moderation, P2P swarm tracker, embedded studio UI)"
+description = "Single-binary low-latency live broadcast server on rtci 1.6 (WHIP ingest, WHEP/rtci-sfu playback, authoritative chat & moderation, P2P swarm tracker, embedded studio UI)"
 
 [dependencies]
 axum.workspace = true
@@ -16,6 +16,7 @@ env_logger.workspace = true
 futures-util.workspace = true
 http.workspace = true
 log.workspace = true
+rand.workspace = true
 rtci.workspace = true
 rtci-ingest.workspace = true
 rtci-live-chat.workspace = true
@@ -26,6 +27,8 @@ rtci-swarm.workspace = true
 rtci-whip.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

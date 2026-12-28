@@ -1,4 +1,4 @@
-//! Low-latency live SFU and batched UDP driver built on `rtci 1.1` + `rtci-sfu 1.1`.
+//! Low-latency live SFU and batched UDP driver built on `rtci 1.6` + `rtci-sfu 1.6`.
 //!
 //! Extends `rtci-sfu`'s sans-I/O forwarding model (`layers`, `rewrite`, `UfragMux`) with:
 //! - Chrome GCC + low-latency immediate-release pacer + `MulticastDnsMode::Disabled` on all
