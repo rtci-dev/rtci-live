@@ -772,22 +772,35 @@ async fn swarm_session_tokens_prevent_hijack_and_forged_reports() {
     ))
     .await
     .unwrap();
-    // Follow with ping to verify no error was sent for the valid report
+    // Follow with ping to verify no error was sent for the valid report.
+    // The valid report may also trigger an asynchronous swarm rebalance
+    // (`assignment`) frame before the `pong` arrives, so drain non-error
+    // control frames until `pong`.
     ws_a.send(WsMessage::Text(
         json!({ "type": "ping" }).to_string().into(),
     ))
     .await
     .unwrap();
-    let pong = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
-        .await
-        .expect("pong timeout")
-        .unwrap()
-        .unwrap();
-    let pong_json: Value = match pong {
-        WsMessage::Text(t) => serde_json::from_str(&t).unwrap(),
-        other => panic!("expected pong json, got {other:?}"),
-    };
-    assert_eq!(pong_json["type"], "pong");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let msg = tokio::time::timeout(remaining, ws_a.next())
+            .await
+            .expect("pong timeout")
+            .unwrap()
+            .unwrap();
+        let msg_json: Value = match msg {
+            WsMessage::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected json, got {other:?}"),
+        };
+        assert_ne!(
+            msg_json["type"], "error",
+            "valid report_bad_chunk must not return error: {msg_json}"
+        );
+        if msg_json["type"] == "pong" {
+            break;
+        }
+    }
 
     let _ = ws_a.close(None).await;
     handle.abort();
