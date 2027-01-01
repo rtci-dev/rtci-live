@@ -139,6 +139,24 @@ cache.insert(decoded);
 
 ---
 
+## RTCI Cloud Reference Blueprint
+
+Deploy `rtci-live` directly against managed sovereign STUN/TURN/TURNS and E2EE WHIP/WHEP SFU rooms on **[RTCI Cloud](https://cloud.rtci.dev)** (`us` / `eu` / BYOC):
+
+```bash
+# 1. Mint a scoped WHIP/WHEP + TURN capability JWT from your backend:
+curl -sS -X POST https://cloud.rtci.dev/v1/tokens \
+  -H "Authorization: Bearer $RTCI_CLOUD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"room":"live-stage","scopes":["sfu:*","whip:*","whep:*","turn:relay"]}'
+
+# 2. Pass the returned whip_url, whep_url, token, and iceServers into your rtci-live publisher/viewer.
+```
+
+See the **Reference Blueprints** tab in the [RTCI Cloud Console](https://cloud.rtci.dev/console) for interactive room creation, token minting, and live WHIP/WHEP smoke tests.
+
+---
+
 ## Development & Verification
 
 ```bash
